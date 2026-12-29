@@ -39,6 +39,8 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 docker compose up --build   # HTTP API on :8090
 ```
 
+Docker build and run verified Dec 29, 2026: image `williekay/document-qa-api:local` built from this Dockerfile and the container health endpoint returned 200.
+
 ## Usage
 
 ```bash
