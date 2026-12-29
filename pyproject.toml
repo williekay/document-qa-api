@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "document-qa-api"
+version = "0.1.0"
+description = "Extractive document Q&A API with TF-IDF retrieval and cited passages, stdlib only"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "William Kwaw Nrenzah" }]
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["src"]
