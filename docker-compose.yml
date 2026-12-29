@@ -1,0 +1,12 @@
+services:
+  document-qa-api:
+    build: .
+    ports:
+      - "8090:8090"
+    environment:
+      DOCQA_HOST: "0.0.0.0"
+      DOCQA_PORT: "8090"
+    volumes:
+      - app-data:/data
+volumes:
+  app-data:

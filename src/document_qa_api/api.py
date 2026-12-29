@@ -1,56 +1,95 @@
-"""API layer: a plain handle(method, path, body) -> (status, dict) core that
-tests can call offline, plus an http.server adapter for real use.
+"""HTTP API over DocumentQAService, plus the original DocumentQA facade.
 
-Answers are extractive: the API returns the retrieved passages themselves with
-citations like [doc:fees#0]. It never generates text, so it cannot hallucinate
-an answer that is not in the documents. If nothing matches, it says so.
+Answers are extractive: retrieved passages quoted with citations like
+[doc:fees#0]. Nothing is generated, so nothing can be hallucinated.
 """
+from __future__ import annotations
+
 import json
-from http.server import BaseHTTPRequestHandler, HTTPServer
-from .index import TfidfIndex
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlsplit
+
+from .config import Config
+from .errors import DocumentQAError, ValidationError
+from .service import DocumentQAService
+
+
+def _int_param(query, name, default):
+    raw = query.get(name, [None])[0]
+    if raw is None:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValidationError(f"{name} must be an integer") from exc
+
 
 class DocumentQA:
-    def __init__(self):
-        self.index = TfidfIndex()
-        self.documents = {}
+    """Back-compatible facade: DocumentQA().handle(method, path, body)."""
 
-    def ingest(self, doc_id, text):
-        if not doc_id or not text or not text.strip():
-            raise ValueError("doc_id and non-empty text are required")
-        self.documents[doc_id] = text
-        return self.index.add_document(doc_id, text)
+    def __init__(self, service=None):
+        self.service = service or DocumentQAService()
 
-    def ask(self, question, top_k=3):
-        hits = self.index.search(question, top_k=top_k)
-        passages = [{"citation": f"[doc:{h.chunk.doc_id}#{h.chunk.chunk_index}]",
-                     "doc_id": h.chunk.doc_id, "score": h.score,
-                     "text": h.chunk.text} for h in hits]
-        return {"question": question, "found": bool(passages),
-                "answer": passages[0]["text"] if passages else
-                          "No passage in the documents matches that question.",
-                "passages": passages}
+    @property
+    def index(self):
+        return self.service.index
+
+    @property
+    def documents(self):
+        return self.service.documents
+
+    def ingest(self, doc_id, text, title="", tags=()):
+        try:
+            return self.service.ingest(doc_id, text, title, tags)["chunks_added"]
+        except ValidationError as exc:
+            raise ValueError(str(exc)) from exc
+
+    def ask(self, question, top_k=3, min_score=0.0):
+        return self.service.ask(question, top_k=top_k, min_score=min_score)
 
     def handle(self, method, path, body=None):
-        """Offline-testable request handler. Returns (status, dict)."""
-        body = body or {}
-        if method == "GET" and path == "/health":
-            return 200, {"status": "ok", "documents": len(self.documents),
-                         "chunks": len(self.index.chunks)}
-        if method == "POST" and path == "/documents":
-            try:
-                n = self.ingest(body.get("doc_id", ""), body.get("text", ""))
-            except ValueError as exc:
-                return 400, {"error": str(exc)}
-            return 201, {"doc_id": body["doc_id"], "chunks_added": n}
-        if method == "POST" and path == "/ask":
-            question = body.get("question", "")
-            if not question.strip():
-                return 400, {"error": "question is required"}
-            return 200, self.ask(question, top_k=int(body.get("top_k", 3)))
-        return 404, {"error": f"no route for {method} {path}"}
+        split = urlsplit(path)
+        return self._route(method, split.path, parse_qs(split.query), body or {})
 
-def serve(host="127.0.0.1", port=8090):  # pragma: no cover - manual run
-    qa = DocumentQA()
+    def _route(self, method, path, query, body):
+        svc = self.service
+        try:
+            if method == "GET" and path == "/health":
+                return 200, svc.health()
+            if method == "GET" and path == "/metrics":
+                return 200, svc.metrics()
+            if method == "GET" and path == "/documents":
+                return 200, svc.list_documents(
+                    _int_param(query, "limit", 50), _int_param(query, "offset", 0),
+                    query.get("q", [None])[0], query.get("tag", [None])[0])
+            if method == "POST" and path == "/documents":
+                result = svc.ingest(body.get("doc_id", ""), body.get("text", ""),
+                                    body.get("title", ""), body.get("tags", ()))
+                return (201 if result["created"] else 200), result
+            if method == "POST" and path == "/documents/bulk":
+                return 200, svc.ingest_bulk(body.get("documents"))
+            if method == "POST" and path == "/seed":
+                return 200, svc.seed()
+            if path.startswith("/documents/"):
+                doc_id = unquote(path[len("/documents/"):])
+                if method == "GET":
+                    return 200, svc.get_document(doc_id)
+                if method == "DELETE":
+                    return 200, svc.delete_document(doc_id)
+            if method == "POST" and path == "/ask":
+                top_k = body.get("top_k", 3)
+                if not isinstance(top_k, int):
+                    raise ValidationError("top_k must be an integer")
+                return 200, svc.ask(body.get("question", ""), top_k=top_k,
+                                    min_score=body.get("min_score", 0.0))
+            return 404, {"error": f"no route for {method} {path}", "code": "not_found"}
+        except DocumentQAError as exc:
+            return exc.status, {"error": str(exc), "code": exc.code}
+
+
+def serve(host="127.0.0.1", port=8090, service=None):  # pragma: no cover
+    qa = DocumentQA(service or DocumentQAService.from_config(Config.from_env()))
+
     class Handler(BaseHTTPRequestHandler):
         def _reply(self, method):
             length = int(self.headers.get("Content-Length") or 0)
@@ -66,8 +105,18 @@ def serve(host="127.0.0.1", port=8090):  # pragma: no cover - manual run
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
-        def do_GET(self): self._reply("GET")
-        def do_POST(self): self._reply("POST")
-        def log_message(self, *args): pass
+
+        def do_GET(self):
+            self._reply("GET")
+
+        def do_POST(self):
+            self._reply("POST")
+
+        def do_DELETE(self):
+            self._reply("DELETE")
+
+        def log_message(self, *args):
+            pass
+
     print(f"listening on http://{host}:{port}")
-    HTTPServer((host, port), Handler).serve_forever()
+    ThreadingHTTPServer((host, port), Handler).serve_forever()
